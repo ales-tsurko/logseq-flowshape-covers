@@ -29,7 +29,7 @@ const headers = new PageHeaders(api);
 class Cancelled extends Error {}
 let worker: Worker | undefined;
 let polling = false;
-let watched: { graphKey: string; coverIdent: string; ids: string; signature: string; palette: string; inheritance: string } | undefined;
+let watched: { graphKey: string; coverIdent: string; ids: string; enabledIds: string; signature: string; palette: string; inheritance: string } | undefined;
 let nextJob = 0;
 const failed = new Set<string>();
 const jobs = new Map<number, { resolve: (value: string) => void; reject: (error: Error) => void; timeout: ReturnType<typeof setTimeout> }>();
@@ -146,6 +146,10 @@ async function queryGraph(graphKey: string, text: string, ...inputs: unknown[]):
     waitForDatabase,
   );
 }
+function queryResultFeatureType(): any {
+  const toKeyword = api.Experiments?.Utils?.toKeyword ?? api.sdk?.utils?.toKeyword;
+  return toKeyword?.('query-result');
+}
 async function checkSnapshot() {
   if (running || polling || disposed) return;
   polling = true;
@@ -154,6 +158,10 @@ async function checkSnapshot() {
     if (!graph || !enabledGraph(graph.name)) return;
     const graphKey = graph.url || graph.path || graph.name;
     if (!watched || watched.graphKey !== graphKey) { schedule(0); return; }
+    const classViews = await query(`[:find ?uuid :where [?v :logseq.property.view/feature-type :class-objects] [?v :logseq.property/view-for ?owner] [(contains? #{${watched.enabledIds}} ?owner)] [?v :block/uuid ?uuid] [?v :logseq.property.view/type ?type] [?type :block/title "Gallery View"] (not [?v :logseq.property.view/gallery-asset-property])]`);
+    const queryViews = await query(`[:find ?uuid :where [?v :logseq.property.view/type ?type] [?type :block/title "Gallery View"] [?v :block/uuid ?uuid] (not [?v :logseq.property.view/gallery-asset-property]) [?v :logseq.property/query ?q] [?q :block/refs ?tag] [(contains? #{${watched.enabledIds}} ?tag)]]`);
+    const queryViewFeatures = queryResultFeatureType() == null ? [] : await query(`[:find ?uuid :where [?v :logseq.property.view/type ?type] [?type :block/title "Gallery View"] [?v :block/uuid ?uuid] [?v :logseq.property/query ?q] [?q :block/refs ?tag] [(contains? #{${watched.enabledIds}} ?tag)] (not [?v :logseq.property.view/feature-type])]`);
+    if (classViews.length || queryViews.length || queryViewFeatures.length) { schedule(0); return; }
     await refreshHeader();
     await updateTheme();
     if (JSON.stringify(palette) !== watched.palette) { schedule(0); return; }
@@ -200,8 +208,8 @@ async function run(onlyUuid?: string) {
     const inheritance = await queryGraph(graphKey, '[:find ?child ?parent :where [?child :logseq.property.class/extends ?parent]]');
     const matches = resolveRules(graphRules, tags, inheritance);
     if (!matches.size) { headers.clear(true); setStatus('Configured tags were not found in this graph.'); return; }
-    const tagIds = new Set(matches.keys());
-    const ids = [...tagIds].join(' ');
+    const ids = [...matches.keys()].join(' ');
+    const enabledIds = [...matches].filter(([, match]) => match.rule.enabled).map(([id]) => id).join(' ');
     const schemaRows = await queryGraph(graphKey, '[:find ?tag :in $ ?cover :where [?tag :logseq.property.class/properties ?cover]]', coverId);
     const withCover = new Set(schemaRows.map(row => row[0]));
     for (const rule of graphRules.filter(rule => rule.enabled)) {
@@ -228,9 +236,20 @@ async function run(onlyUuid?: string) {
     const targets = onlyUuid ? allTargets.filter(row => String(row[1]) === onlyUuid) : allTargets;
     const coverRows = await queryGraph(graphKey, `[:find ?e ?asset ?uuid ?title ?type :where [?e :${coverIdent} ?asset] [?asset :block/uuid ?uuid] [?asset :block/title ?title] [(get-else $ ?asset :logseq.property.asset/type "") ?type]]`);
     const covers = new Map(coverRows.map(row => [row[0], row.slice(1)]));
-    const galleryViews = await queryGraph(graphKey, '[:find ?uuid ?owner :where [?v :logseq.property.view/feature-type :class-objects] [?v :logseq.property/view-for ?owner] [?v :block/uuid ?uuid] [?v :logseq.property.view/type ?type] [?type :block/title "Gallery View"] (not [?v :logseq.property.view/gallery-asset-property])]');
-    for (const [uuid, owner] of galleryViews) if (matches.get(owner)?.rule.enabled) {
-      await checkGraph(); await api.Editor.upsertBlockProperty(String(uuid), 'logseq.property.view/gallery-asset-property', coverId, { entityId: true });
+    const classGalleryViews = await queryGraph(graphKey, `[:find ?uuid ?owner :where [?v :logseq.property.view/feature-type :class-objects] [?v :logseq.property/view-for ?owner] [(contains? #{${enabledIds}} ?owner)] [?v :block/uuid ?uuid] [?v :logseq.property.view/type ?type] [?type :block/title "Gallery View"] (not [?v :logseq.property.view/gallery-asset-property])]`);
+    const queryGalleryViews = await queryGraph(graphKey, `[:find ?uuid ?tag :where [?v :logseq.property.view/type ?type] [?type :block/title "Gallery View"] [?v :block/uuid ?uuid] (not [?v :logseq.property.view/gallery-asset-property]) [?v :logseq.property/query ?q] [?q :block/refs ?tag] [(contains? #{${enabledIds}} ?tag)]]`);
+    const queryViewFeatures = await queryGraph(graphKey, `[:find ?uuid :where [?v :logseq.property.view/type ?type] [?type :block/title "Gallery View"] [?v :block/uuid ?uuid] [?v :logseq.property/query ?q] [?q :block/refs ?tag] [(contains? #{${enabledIds}} ?tag)] (not [?v :logseq.property.view/feature-type])]`);
+    const galleryViewIds = new Set<string>();
+    for (const [uuid, owner] of classGalleryViews) if (matches.get(owner)?.rule.enabled) galleryViewIds.add(String(uuid));
+    for (const [uuid, tag] of queryGalleryViews) if (matches.get(tag)?.rule.enabled) galleryViewIds.add(String(uuid));
+    for (const uuid of galleryViewIds) {
+      await checkGraph();
+      await api.Editor.upsertBlockProperty(uuid, 'logseq.property.view/gallery-asset-property', coverId, { entityId: true });
+    }
+    const queryResultType = queryResultFeatureType();
+    if (queryResultType != null) for (const [uuid] of queryViewFeatures) {
+      await checkGraph();
+      await api.Editor.upsertBlockProperty(String(uuid), 'logseq.property.view/feature-type', queryResultType);
     }
     setStatus(`Checking ${targets.length} objects in configured tags…`);
     for (const [id, rawUuid] of targets) {
@@ -269,7 +288,7 @@ async function run(onlyUuid?: string) {
         console.error('[Flowshape Covers]', uuid, error);
       }
     }
-    watched = { graphKey, coverIdent, ids, signature: snapshotKey(rawTargets.map(row => [row[0], row[3], covers.get(row[0])?.[0] || 0])), palette: JSON.stringify(generationPalette), inheritance: snapshotKey(inheritance) };
+    watched = { graphKey, coverIdent, ids, enabledIds, signature: snapshotKey(rawTargets.map(row => [row[0], row[3], covers.get(row[0])?.[0] || 0])), palette: JSON.stringify(generationPalette), inheritance: snapshotKey(inheritance) };
     await checkGraph();
     headers.setContext(graphKey, new Map<string, HeaderTarget>(allTargets.map(([id, uuid]) => {
       const cover = covers.get(id);
