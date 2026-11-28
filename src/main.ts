@@ -2,6 +2,7 @@ declare const logseq: any;
 declare const WORKER_FILE: string;
 import { fingerprint, isOwnedCover, coverTitle, type CoverConfig, type Palette } from './engine';
 import { createCoverAsset } from './assets';
+import { errorMessage, isDatabaseUnavailable, retryDatabase } from './db';
 import { shouldScan } from './events';
 import { snapshotKey } from './snapshot';
 import { graphName, normalizeRules, rulesForGraph, migrateLegacyRules, resolveRules, matchRule, type TagInfo, type TagRule } from './rules';
@@ -20,7 +21,10 @@ let storedRules: TagRule[] = [];
 let automaticEnabled = true;
 let toolbarButtonVisible = false;
 let revision = 0;
+let settingsRulesRevision = 0;
 let closeSettings: (() => void) | undefined;
+let migratingLegacySettings = false;
+let legacySettingsMigrated = false;
 const headers = new PageHeaders(api);
 class Cancelled extends Error {}
 let worker: Worker | undefined;
@@ -42,8 +46,8 @@ function updateToolbarButton(visible: boolean) {
 function enabledGraph(name: string) {
   return automaticEnabled && rulesForGraph(storedRules, name).some(rule => rule.enabled);
 }
-async function loadTags(): Promise<TagInfo[]> {
-  return (await query('[:find ?id ?uuid ?title :where [?id :block/tags :logseq.class/Tag] [?id :block/uuid ?uuid] [?id :block/title ?title] (not [?id :logseq.property/deleted-at])]'))
+async function loadTags(graphKey: string): Promise<TagInfo[]> {
+  return (await queryGraph(graphKey, '[:find ?id ?uuid ?title :where [?id :block/tags :logseq.class/Tag] [?id :block/uuid ?uuid] [?id :block/title ?title] (not [?id :logseq.property/deleted-at])]'))
     .map(([id, uuid, name]) => ({ id, uuid: String(uuid), name: String(name) }));
 }
 async function refreshHeader() {
@@ -51,9 +55,10 @@ async function refreshHeader() {
   try { await headers.refresh(); } catch (error) { console.warn('[Flowshape Covers] Page header', error); }
 }
 function setStatus(message: string) {
+  const changed = message !== stats;
   stats = message;
   if (document.getElementById('status')) $('status').textContent = message;
-  console.info('[Flowshape Covers]', message);
+  if (changed) console.info('[Flowshape Covers]', message);
 }
 function generate(uuid: string, cfg: CoverConfig, colors = palette): Promise<string> {
   if (!worker) {
@@ -103,17 +108,44 @@ function schedule(delay = 700) {
 }
 function report(error: unknown) {
   if (error instanceof Cancelled) return;
+  if (isDatabaseUnavailable(error)) {
+    setStatus('Waiting for Logseq’s database…');
+    schedule(1500);
+    return;
+  }
   const message = errorMessage(error);
   setStatus(message);
   console.error('[Flowshape Covers]', error);
   void api.UI.showMsg(`Flowshape covers: ${message}`, 'error', { key: 'flowshape-error', timeout: 6000 });
 }
-function errorMessage(error: unknown): string {
-  if (typeof error === 'string') return error;
-  if (error && typeof error === 'object' && 'message' in error) return String(error.message);
-  return JSON.stringify(error);
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+const waitForDatabase = async (attempt: number) => {
+  if (attempt === 0) setStatus('Waiting for Logseq’s database…');
+  await sleep(Math.min(1500, 100 * 2 ** attempt));
+};
+async function query(text: string, ...inputs: unknown[]): Promise<any[]> {
+  return retryDatabase(
+    async () => {
+      if (disposed) throw new Cancelled('Plugin unloaded');
+      return (await api.DB.datascriptQuery(text, ...inputs)) || [];
+    },
+    waitForDatabase,
+  );
 }
-async function query(text: string, ...inputs: unknown[]): Promise<any[]> { return (await api.DB.datascriptQuery(text, ...inputs)) || []; }
+async function queryGraph(graphKey: string, text: string, ...inputs: unknown[]): Promise<any[]> {
+  return retryDatabase(
+    async () => {
+      if (disposed) throw new Cancelled('Plugin unloaded');
+      const before = await api.App.getCurrentGraph();
+      if ((before?.url || before?.path || before?.name) !== graphKey) throw new Cancelled('Generation superseded');
+      const rows = (await api.DB.datascriptQuery(text, ...inputs)) || [];
+      const after = await api.App.getCurrentGraph();
+      if ((after?.url || after?.path || after?.name) !== graphKey) throw new Cancelled('Generation superseded');
+      return rows;
+    },
+    waitForDatabase,
+  );
+}
 async function checkSnapshot() {
   if (running || polling || disposed) return;
   polling = true;
@@ -137,7 +169,13 @@ async function checkSnapshot() {
 async function run(onlyUuid?: string) {
   if (running) { queued = true; return; }
   const graph = await api.App.getCurrentGraph();
-  if (!graph || !enabledGraph(graph.name)) { headers.clear(true); setStatus('No active tag rules. Add a tag in cover settings.'); return; }
+  if (!graph) {
+    headers.clear(true);
+    setStatus('Waiting for a graph to open…');
+    if (automaticEnabled) schedule(2000);
+    return;
+  }
+  if (!enabledGraph(graph.name)) { headers.clear(true); setStatus('No active tag rules. Add a tag in cover settings.'); return; }
   running = true; queued = false;
   const graphKey = graph.url || graph.path || graph.name;
   const rulesRevision = revision;
@@ -152,29 +190,29 @@ async function run(onlyUuid?: string) {
     await updateTheme();
     const generationPalette = { ...palette };
     stage = 'Read Cover schema';
-    const coverProperties = await query('[:find ?p ?ident ?uuid ?type :where [?p :block/title "Cover"] [?p :db/ident ?ident] [?p :block/uuid ?uuid] [?p :logseq.property/type ?type]]');
+    const coverProperties = await queryGraph(graphKey, '[:find ?p ?ident ?uuid ?type :where [?p :block/title "Cover"] [?p :db/ident ?ident] [?p :block/uuid ?uuid] [?p :logseq.property/type ?type]]');
     const cover = coverProperties.find(row => qualified(row[3]) === 'asset');
     if (!cover) throw new Error('Add a Cover property of type Asset to this graph first');
     const [coverId, rawCoverIdent] = cover;
     const coverIdent = qualified(rawCoverIdent);
     stage = 'Read configured tags';
-    const tags = await loadTags();
-    const inheritance = await query('[:find ?child ?parent :where [?child :logseq.property.class/extends ?parent]]');
+    const tags = await loadTags(graphKey);
+    const inheritance = await queryGraph(graphKey, '[:find ?child ?parent :where [?child :logseq.property.class/extends ?parent]]');
     const matches = resolveRules(graphRules, tags, inheritance);
     if (!matches.size) { headers.clear(true); setStatus('Configured tags were not found in this graph.'); return; }
     const tagIds = new Set(matches.keys());
     const ids = [...tagIds].join(' ');
-    const schemaRows = await query('[:find ?tag :in $ ?cover :where [?tag :logseq.property.class/properties ?cover]]', coverId);
+    const schemaRows = await queryGraph(graphKey, '[:find ?tag :in $ ?cover :where [?tag :logseq.property.class/properties ?cover]]', coverId);
     const withCover = new Set(schemaRows.map(row => row[0]));
     for (const rule of graphRules.filter(rule => rule.enabled)) {
       const tag = tags.find(tag => tag.uuid === rule.tagUuid);
       if (tag && !withCover.has(tag.id)) { await checkGraph(); await api.Editor.addTagProperty(tag.uuid, String(cover[2])); }
     }
-    const assetTags = await query('[:find ?id ?uuid :where [?id :db/ident :logseq.class/Asset] [?id :block/uuid ?uuid]]');
+    const assetTags = await queryGraph(graphKey, '[:find ?id ?uuid :where [?id :db/ident :logseq.class/Asset] [?id :block/uuid ?uuid]]');
     if (!assetTags.length) throw new Error('The graph’s built-in Asset tag could not be found');
     const assetTagUuid = String(assetTags[0][1]);
     stage = 'Find objects in configured tags';
-    const rawTargets = await query(`[:find ?e ?uuid ?title ?t :where [?e :block/tags ?t] [(contains? #{${ids}} ?t)] [?e :block/uuid ?uuid] [?e :block/title ?title] (not [?e :logseq.property/deleted-at])]`);
+    const rawTargets = await queryGraph(graphKey, `[:find ?e ?uuid ?title ?t :where [?e :block/tags ?t] [(contains? #{${ids}} ?t)] [?e :block/uuid ?uuid] [?e :block/title ?title] (not [?e :logseq.property/deleted-at])]`);
     const nodes = new Map<number, { row: any[]; tags: number[] }>();
     for (const row of rawTargets) {
       if (!nodes.has(row[0])) nodes.set(row[0], { row: row.slice(0, 3), tags: [] });
@@ -188,9 +226,9 @@ async function run(onlyUuid?: string) {
       return [node.row];
     });
     const targets = onlyUuid ? allTargets.filter(row => String(row[1]) === onlyUuid) : allTargets;
-    const coverRows = await query(`[:find ?e ?asset ?uuid ?title ?type :where [?e :${coverIdent} ?asset] [?asset :block/uuid ?uuid] [?asset :block/title ?title] [(get-else $ ?asset :logseq.property.asset/type "") ?type]]`);
+    const coverRows = await queryGraph(graphKey, `[:find ?e ?asset ?uuid ?title ?type :where [?e :${coverIdent} ?asset] [?asset :block/uuid ?uuid] [?asset :block/title ?title] [(get-else $ ?asset :logseq.property.asset/type "") ?type]]`);
     const covers = new Map(coverRows.map(row => [row[0], row.slice(1)]));
-    const galleryViews = await query('[:find ?uuid ?owner :where [?v :logseq.property.view/feature-type :class-objects] [?v :logseq.property/view-for ?owner] [?v :block/uuid ?uuid] [?v :logseq.property.view/type ?type] [?type :block/title "Gallery View"] (not [?v :logseq.property.view/gallery-asset-property])]');
+    const galleryViews = await queryGraph(graphKey, '[:find ?uuid ?owner :where [?v :logseq.property.view/feature-type :class-objects] [?v :logseq.property/view-for ?owner] [?v :block/uuid ?uuid] [?v :logseq.property.view/type ?type] [?type :block/title "Gallery View"] (not [?v :logseq.property.view/gallery-asset-property])]');
     for (const [uuid, owner] of galleryViews) if (matches.get(owner)?.rule.enabled) {
       await checkGraph(); await api.Editor.upsertBlockProperty(String(uuid), 'logseq.property.view/gallery-asset-property', coverId, { entityId: true });
     }
@@ -208,7 +246,7 @@ async function run(onlyUuid?: string) {
         if (old && !isOwnedCover(old[2], uuid)) { kept++; continue; }
         const title = coverTitle(uuid, signature);
         if (old?.[2] === title) { kept++; continue; }
-        const cached = (await query('[:find ?id ?uuid :in $ ?title :where [?id :block/title ?title] [?id :block/tags :logseq.class/Asset] [?id :block/uuid ?uuid] (not [?id :logseq.property/deleted-at])]', title))[0];
+        const cached = (await queryGraph(graphKey, '[:find ?id ?uuid :in $ ?title :where [?id :block/title ?title] [?id :block/tags :logseq.class/Asset] [?id :block/uuid ?uuid] (not [?id :logseq.property/deleted-at])]', title))[0];
         let asset = cached ? { id: cached[0], uuid: String(cached[1]) } : null;
         if (!asset) {
           const svg = await generate(uuid, cfg, generationPalette);
@@ -216,15 +254,17 @@ async function run(onlyUuid?: string) {
         }
         await checkGraph();
         // Re-read immediately before assignment, preserving an intervening manual change.
-        const current = (await query(`[:find ?a :in $ ?e :where [?e :${coverIdent} ?a]]`, id))[0]?.[0];
+        const current = (await queryGraph(graphKey, `[:find ?a :in $ ?e :where [?e :${coverIdent} ?a]]`, id))[0]?.[0];
         if (current !== old?.[0]) { kept++; continue; }
-        const currentTags = (await query('[:find ?t :in $ ?e :where [?e :block/tags ?t]]', id)).map(row => row[0]);
+        const currentTags = (await queryGraph(graphKey, '[:find ?t :in $ ?e :where [?e :block/tags ?t]]', id)).map(row => row[0]);
         if (matchRule(currentTags, matches)?.tagUuid !== winningRules.get(id)!.tagUuid) { queued = true; continue; }
+        await checkGraph();
         await api.Editor.upsertBlockProperty(uuid, coverIdent, asset.id, { entityId: true });
         covers.set(id, [asset.id, asset.uuid, title, 'svg']);
         if (old) updated++; else added++;
       } catch (error) {
         if (error instanceof Cancelled) throw error;
+        if (isDatabaseUnavailable(error)) { queued = true; throw new Cancelled('Database unavailable'); }
         failed.add(failureKey); errors++;
         console.error('[Flowshape Covers]', uuid, error);
       }
@@ -239,6 +279,7 @@ async function run(onlyUuid?: string) {
     setStatus(`${added} added · ${updated} updated · ${kept} kept${errors ? ` · ${errors} failed (see console)` : ''}`);
   } catch (error) {
     if (error instanceof Cancelled) return;
+    if (isDatabaseUnavailable(error)) { setStatus('Waiting for Logseq’s database…'); queued = true; return; }
     const message = errorMessage(error);
     throw new Error(`${stage}: ${message}`);
   } finally {
@@ -252,27 +293,52 @@ async function openSettings() {
   await updateTheme();
   const graph = await api.App.getCurrentGraph();
   if (!graph) throw new Error('Open a graph to configure tag covers');
+  const graphKey = graph.url || graph.path || graph.name;
   const page = await api.Editor.getCurrentPage();
   const uuid = String(page?.uuid || page?.['block/uuid'] || 'b8466ada-3750-462f-a4c5-8ea70fbb91eb');
-  closeSettings = showSettings({ api, graph: graphName(graph.name), tags: await loadTags(), rules: storedRules,
+  closeSettings = showSettings({ api, graph: graphName(graph.name), tags: await loadTags(graphKey), rules: storedRules,
     enabled: automaticEnabled, showToolbarButton: toolbarButtonVisible, status: stats, render: config => generate(uuid, config),
     save: (rules, enabled, showToolbarButton) => {
       automaticEnabled = enabled;
-      storedRules = normalizeRules(rules); revision++; watched = undefined; failed.clear(); headers.clear(true);
+      storedRules = normalizeRules(rules); revision++; settingsRulesRevision++; watched = undefined; failed.clear(); headers.clear(true);
       api.updateSettings({ rules: structuredClone(storedRules), rulesVersion: 1, enabled, showToolbarButton });
       updateToolbarButton(showToolbarButton); schedule(0);
     }, fill: () => { failed.clear(); schedule(0); },
   });
 }
 
+function retryMigration(delay: number) {
+  if (!disposed) setTimeout(() => void migrateLegacySettings().catch(report), delay);
+}
+
+async function migrateLegacySettings() {
+  if (legacySettingsMigrated || migratingLegacySettings) return;
+  if (settingsRulesRevision > 0 || Array.isArray(api.settings?.rules)) { legacySettingsMigrated = true; return; }
+  migratingLegacySettings = true;
+  const startRulesRevision = settingsRulesRevision;
+  try {
+    const graph = await api.App.getCurrentGraph();
+    if (!graph) return;
+    const graphKey = graph.url || graph.path || graph.name;
+    const tags = await loadTags(graphKey);
+    const now = await api.App.getCurrentGraph();
+    if ((now?.url || now?.path || now?.name) !== graphKey) { retryMigration(500); return; }
+    if (settingsRulesRevision !== startRulesRevision || Array.isArray(api.settings?.rules)) { legacySettingsMigrated = true; return; }
+    storedRules = normalizeRules(migrateLegacyRules(api.settings, graph.name, tags) || []);
+    api.updateSettings({ rules: structuredClone(storedRules), rulesVersion: 1 });
+    legacySettingsMigrated = true;
+    schedule(0);
+  } catch (error) {
+    if (error instanceof Cancelled) { retryMigration(500); return; }
+    if (!isDatabaseUnavailable(error)) throw error;
+    retryMigration(3000);
+  } finally { migratingLegacySettings = false; }
+}
+
 async function main() {
   automaticEnabled = api.settings?.enabled !== false;
   storedRules = normalizeRules(api.settings?.rules);
-  const graph = await api.App.getCurrentGraph();
-  if (graph && !Array.isArray(api.settings?.rules)) {
-    storedRules = normalizeRules(migrateLegacyRules(api.settings, graph.name, await loadTags()) || []);
-    api.updateSettings({ rules: structuredClone(storedRules), rulesVersion: 1 });
-  }
+  legacySettingsMigrated = Array.isArray(api.settings?.rules);
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape') { event.stopPropagation(); closeSettings?.(); api.hideMainUI(); }
   });
@@ -295,12 +361,22 @@ async function main() {
   });
   updateToolbarButton(api.settings?.showToolbarButton === true);
   cleanups.push(api.DB.onChanged((event: any) => { if (shouldScan(event)) schedule(); }));
-  cleanups.push(api.App.onCurrentGraphChanged(() => { revision++; watched = undefined; failed.clear(); headers.clear(true); schedule(1000); }));
+  cleanups.push(api.App.onCurrentGraphChanged(() => {
+    revision++; watched = undefined; failed.clear(); headers.clear(true);
+    void migrateLegacySettings().catch(report);
+    schedule(1000);
+  }));
   cleanups.push(api.App.onRouteChanged(() => { headers.clear(); void refreshHeader(); }));
   cleanups.push(api.App.onPageHeadActionsSlotted(() => void refreshHeader()));
   cleanups.push(api.App.onThemeModeChanged(() => { schedule(900); }));
   cleanups.push(api.App.onThemeChanged(() => { schedule(1000); }));
-  cleanups.push(api.onSettingsChanged((settings: any) => { updateToolbarButton(settings.showToolbarButton === true); automaticEnabled = settings.enabled !== false; storedRules = normalizeRules(settings.rules); revision++; watched = undefined; failed.clear(); headers.clear(true); schedule(); }));
+  cleanups.push(api.onSettingsChanged((settings: any) => {
+    updateToolbarButton(settings.showToolbarButton === true);
+    automaticEnabled = settings.enabled !== false;
+    storedRules = normalizeRules(settings.rules); revision++;
+    if (Array.isArray(settings.rules)) settingsRulesRevision++;
+    watched = undefined; failed.clear(); headers.clear(true); schedule();
+  }));
   // Current DB builds can omit plugin change hooks. One small reference query
   // catches those events without rescanning or regenerating unchanged covers.
   const snapshotTimer = setInterval(() => void checkSnapshot(), 5000);
@@ -308,6 +384,7 @@ async function main() {
     disposed = true; clearTimeout(timer); clearInterval(snapshotTimer); cleanups.forEach(off => off?.());
     closeSettings?.(); headers.clear(true); stopWorker('Plugin unloaded');
   });
+  void migrateLegacySettings().catch(report);
   schedule(1200);
 }
 api.ready(main).catch(report);
